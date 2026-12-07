@@ -1,0 +1,178 @@
+// Generate the six client descriptors and permission table from pinned LND and LiT.
+package main
+
+import (
+	"fmt"
+	"go/format"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+
+	"github.com/lightninglabs/lightning-terminal/perms"
+	"github.com/lightningnetwork/lnd/lnrpc"
+	"github.com/lightningnetwork/lnd/lnrpc/routerrpc"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protodesc"
+	"google.golang.org/protobuf/reflect/protoreflect"
+	"google.golang.org/protobuf/types/descriptorpb"
+)
+
+type schema struct {
+	messages map[protoreflect.FullName]bool
+	enums    map[protoreflect.FullName]bool
+}
+
+func (s schema) visit(message protoreflect.MessageDescriptor) {
+	// Preserve the entire outer message declaration when a nested type is
+	// referenced. This retains every field, map, oneof, enum and JSON name.
+	for parent, ok := message.Parent().(protoreflect.MessageDescriptor); ok; {
+		message = parent
+		parent, ok = message.Parent().(protoreflect.MessageDescriptor)
+	}
+	name := message.FullName()
+	if s.messages[name] {
+		return
+	}
+	s.messages[name] = true
+	s.visitFields(message)
+}
+
+func (s schema) visitFields(message protoreflect.MessageDescriptor) {
+	fields := message.Fields()
+	for i := 0; i < fields.Len(); i++ {
+		field := fields.Get(i)
+		if referenced := field.Message(); referenced != nil {
+			s.visit(referenced)
+		}
+		if enum := field.Enum(); enum != nil {
+			if owner, ok := enum.Parent().(protoreflect.MessageDescriptor); ok {
+				s.visit(owner)
+			} else {
+				s.enums[enum.FullName()] = true
+			}
+		}
+	}
+	nested := message.Messages()
+	for i := 0; i < nested.Len(); i++ {
+		s.visitFields(nested.Get(i))
+	}
+}
+
+func main() {
+	if len(os.Args) != 2 {
+		fmt.Fprintln(os.Stderr, "usage: go run GENERATOR OUTPUT_DIR")
+		os.Exit(2)
+	}
+	lightning := lnrpc.File_lightning_proto
+	router := routerrpc.File_routerrpc_router_proto
+	services := map[protoreflect.FullName][]protoreflect.Name{
+		"lnrpc.Lightning":  {"GetInfo", "ChannelBalance", "AddInvoice", "LookupInvoice"},
+		"routerrpc.Router": {"SendPaymentV2", "TrackPaymentV2"},
+	}
+	s := schema{
+		messages: make(map[protoreflect.FullName]bool),
+		enums:    make(map[protoreflect.FullName]bool),
+	}
+	s.visit(lightning.Messages().ByName("MacaroonId"))
+	set := new(descriptorpb.FileDescriptorSet)
+	var methodURIs []string
+	for _, file := range []protoreflect.FileDescriptor{lightning, router} {
+		selectedMethods := make(map[protoreflect.FullName]bool)
+		for i := 0; i < file.Services().Len(); i++ {
+			service := file.Services().Get(i)
+			for _, name := range services[service.FullName()] {
+				method := service.Methods().ByName(name)
+				if method == nil || method.IsStreamingClient() {
+					panic(fmt.Sprintf("unsupported RPC descriptor %s.%s", service.FullName(), name))
+				}
+				selectedMethods[method.FullName()] = true
+				methodURIs = append(methodURIs, "/"+string(service.FullName())+"/"+string(method.Name()))
+				s.visit(method.Input())
+				s.visit(method.Output())
+			}
+		}
+		part := protodesc.ToFileDescriptorProto(file)
+		for _, service := range part.GetService() {
+			serviceName := file.Package().Append(protoreflect.Name(service.GetName()))
+			methods := service.Method[:0]
+			for _, method := range service.GetMethod() {
+				if selectedMethods[serviceName.Append(protoreflect.Name(method.GetName()))] {
+					methods = append(methods, method)
+				}
+			}
+			service.Method = methods
+		}
+		set.File = append(set.File, part)
+	}
+
+	for _, file := range set.File {
+		pkg := protoreflect.FullName(file.GetPackage())
+		messages := file.MessageType[:0]
+		for _, message := range file.MessageType {
+			if s.messages[pkg.Append(protoreflect.Name(message.GetName()))] {
+				messages = append(messages, message)
+			}
+		}
+		file.MessageType = messages
+		enums := file.EnumType[:0]
+		for _, enum := range file.EnumType {
+			if s.enums[pkg.Append(protoreflect.Name(enum.GetName()))] {
+				enums = append(enums, enum)
+			}
+		}
+		file.EnumType = enums
+		services := file.Service[:0]
+		for _, service := range file.Service {
+			if len(service.Method) != 0 {
+				services = append(services, service)
+			}
+		}
+		file.Service = services
+		file.SourceCodeInfo = nil
+	}
+	if _, err := protodesc.NewFiles(set); err != nil {
+		panic(err)
+	}
+	raw, err := proto.MarshalOptions{Deterministic: true}.Marshal(set)
+	if err != nil {
+		panic(err)
+	}
+	permissions, err := renderPermissions(methodURIs)
+	if err != nil {
+		panic(err)
+	}
+	for name, data := range map[string][]byte{
+		"wallet_rpc.protoset": raw, "rpc_permissions.go": permissions,
+	} {
+		if err := os.WriteFile(filepath.Join(os.Args[1], name), data, 0644); err != nil {
+			panic(err)
+		}
+	}
+}
+
+func renderPermissions(methodURIs []string) ([]byte, error) {
+	manager, err := perms.NewManager(true)
+	if err != nil {
+		return nil, err
+	}
+	sort.Strings(methodURIs)
+	var source strings.Builder
+	source.WriteString("// Code generated by generate/main.go. DO NOT EDIT.\n\n")
+	source.WriteString("package mobile\n\n")
+	source.WriteString("import \"gopkg.in/macaroon-bakery.v2/bakery\"\n\n")
+	source.WriteString("var walletRPCPermissions = map[string][]bakery.Op{\n")
+	for _, uri := range methodURIs {
+		operations, ok := manager.URIPermissions(uri)
+		if !ok || len(operations) == 0 {
+			return nil, fmt.Errorf("missing or unrestricted upstream permission for %s", uri)
+		}
+		fmt.Fprintf(&source, "\t%q: {\n", uri)
+		for _, op := range operations {
+			fmt.Fprintf(&source, "\t\t{Entity: %q, Action: %q},\n", op.Entity, op.Action)
+		}
+		source.WriteString("\t},\n")
+	}
+	source.WriteString("}\n")
+	return format.Source([]byte(source.String()))
+}
